@@ -1,0 +1,22 @@
+{
+  "name": "@lib-x/anser-sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK for the Anser notification API",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": { "node": ">=22" },
+  "repository": { "type": "git", "url": "https://github.com/lib-x/anser-sdk-ts.git" },
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "typescript": "5.9.3" }
+}

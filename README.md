@@ -1,0 +1,50 @@
+# Anser SDK for TypeScript
+
+Official TypeScript client for the [Anser](https://github.com/ca-x/anser) v1 notification API.
+
+## Install
+
+Requires Node.js 22 or newer and a running Anser server.
+
+```sh
+npm install https://github.com/lib-x/anser-sdk-ts/releases/download/v0.1.0/lib-x-anser-sdk-0.1.0.tgz
+```
+
+## Authenticate
+
+In the Anser admin console, open **API Keys → Create key**. Grant `send` for sending and reading delivery status, or `subscribe` for subscription management. Save the generated key to a secret manager when Anser displays it.
+
+Set `ANSER_URL` to your installation URL, including any reverse-proxy path prefix and without `/v1`. Set `ANSER_API_KEY` from your secret manager. SDK requests use the `Authorization: Bearer` header. Use HTTPS for remote servers.
+
+A key with a topic prefix can only act on matching topics. Direct sends require a key without a prefix. For the example, create and configure an `alerts` topic in Anser. If it is password-protected, also set `ANSER_TOPIC_PASSWORD`.
+
+## Publish and look up delivery
+
+Copy the example to `publish.mjs` and run `node publish.mjs`. The ESM package includes TypeScript declarations.
+
+```js
+import { AnserClient } from "@lib-x/anser-sdk";
+
+const client = new AnserClient({
+  serverUrl: process.env.ANSER_URL,
+  apiKey: process.env.ANSER_API_KEY,
+});
+
+const receipt = await client.publish("alerts", {
+  title: "Build complete",
+  body: "The release is ready.",
+  topic_password: process.env.ANSER_TOPIC_PASSWORD,
+});
+const detail = await client.message(receipt.message_id);
+console.log(receipt.message_id, detail.status);
+```
+
+An HTTP `202` confirms that Anser queued the message. The message can still be pending when you first read it. Save the message ID and check the message detail and its delivery attempts as needed. Use the same key to query a message created with a non-admin key.
+
+## API coverage
+
+`send`, `publish`, `message`, `messages`, `subscribe`, `unsubscribe`. Direct send uses explicit selectors or the server's default route. Messages are paginated by cursor. A protected topic uses `topic_password` on publish and `password` on subscribe. Subscription targets tied to channel accounts require a global administrator.
+
+Pass an `AbortSignal` to cancel requests. For caller-managed send retries, reuse `idempotencyKey`; the SDK does not schedule retries. Catch `ApiError` to inspect HTTP status, API code, and Retry-After. Keep the key on the server when integrating with a website. Server idempotency defaults to a 24-hour window per key.
+
+[Anser documentation](https://ca-x.github.io/anser/?lang=en#sdk) · [简体中文使用说明](https://ca-x.github.io/anser/?lang=zh-CN#sdk)

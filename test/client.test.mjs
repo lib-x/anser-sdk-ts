@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import test from "node:test";
+import { AnserClient, ApiError } from "../dist/index.js";
+
+async function listen(t, handler) {
+  const server = createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test("sends, publishes, inspects and manages subscriptions", async (t) => {
+  const requests = [];
+  const responses = [
+    [202, { message_id: "m1", status: "pending" }],
+    [202, { message_id: "m2", status: "pending" }],
+    [200, { id: "m2", status: "success", deliveries: [{ attempts: [{ n: 1 }] }] }],
+    [200, { items: [], next_cursor: "next" }],
+    [201, { id: "a/b", subscriber_ref: "integration", filter: [], created_at: 1 }],
+    [204],
+  ];
+  const serverUrl = await listen(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    requests.push([request.method, request.url, request.headers.authorization, request.headers["idempotency-key"], body && JSON.parse(body)]);
+    const [status, data] = responses[requests.length - 1];
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify(data));
+  });
+  const sdk = new AnserClient({ serverUrl: serverUrl + "/proxy/", apiKey: "fixture" });
+  assert.equal((await sdk.send({ body: "Direct", channels: [{ channel: "bark" }] })).message_id, "m1");
+  const receipt = await sdk.publish("alerts.test", { title: "Hello", topic_password: "topic-pass" }, {
+    idempotencyKey: "build-42", wait: true, waitTimeoutMs: 4000,
+  });
+  assert.equal(receipt.message_id, "m2");
+  assert.equal((await sdk.message(receipt.message_id)).deliveries[0].attempts[0].n, 1);
+  assert.equal((await sdk.messages({ cursor: "a+b", limit: 5 })).next_cursor, "next");
+  const sub = await sdk.subscribe("alerts.test", { subscriber_ref: "integration", password: "topic-pass" });
+  await sdk.unsubscribe("alerts.test", sub.id);
+  assert.deepEqual(requests, [
+    ["POST", "/proxy/v1/send", "Bearer fixture", undefined, { body: "Direct", channels: [{ channel: "bark" }] }],
+    ["POST", "/proxy/v1/topics/alerts.test/publish?wait=true&timeout_ms=4000", "Bearer fixture", "build-42", { title: "Hello", topic_password: "topic-pass" }],
+    ["GET", "/proxy/v1/messages/m2", "Bearer fixture", undefined, ""],
+    ["GET", "/proxy/v1/messages?cursor=a%2Bb&limit=5", "Bearer fixture", undefined, ""],
+    ["POST", "/proxy/v1/topics/alerts.test/subscriptions", "Bearer fixture", undefined, { subscriber_ref: "integration", password: "topic-pass" }],
+    ["DELETE", "/proxy/v1/topics/alerts.test/subscriptions/a%2Fb", "Bearer fixture", undefined, ""],
+  ]);
+});
+
+test("reports structured failures and blocks redirects", async (t) => {
+  let redirected = false;
+  const target = await listen(t, (_, response) => {
+    redirected = true;
+    response.end();
+  });
+  const serverUrl = await listen(t, (request, response) => {
+    if (request.url.endsWith("/redirect")) {
+      response.writeHead(307, { location: target });
+      response.end();
+      return;
+    }
+    response.writeHead(429, { "retry-after": "5" });
+    response.end(JSON.stringify({ code: "rate_limited", message: "Limit exceeded", details: { limit: 5 } }));
+  });
+  const sdk = new AnserClient({ serverUrl, apiKey: "fixture" });
+  await assert.rejects(sdk.message("limited"), (error) => error instanceof ApiError &&
+    error.status === 429 && error.code === "rate_limited" && error.retryAfter === "5" && error.details.limit === 5);
+  await assert.rejects(sdk.message("redirect"), (error) => error instanceof ApiError && error.status === 307);
+  assert.equal(redirected, false);
+});
+
+test("bounds a stalled HTTP request with its deadline", async (t) => {
+  const serverUrl = await listen(t, () => {});
+  const sdk = new AnserClient({ serverUrl, apiKey: "fixture", timeoutMs: 50 });
+  await assert.rejects(sdk.message("stalled"), { name: "TimeoutError" });
+});
