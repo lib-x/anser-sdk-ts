@@ -40,12 +40,53 @@ export interface Strategy {
   };
 }
 
-export interface Publish extends Message {
+interface Routing {
   channels?: (string | Target)[];
   strategy?: Strategy;
   expire_at?: number;
   callback_url?: string;
   topic_password?: string;
+}
+
+type TemplateReference =
+  | { template_id: string; template_name?: never }
+  | { template_id?: never; template_name: string };
+
+/** Send a stored template without including its title, body, or format. */
+export type TemplatePublish = Omit<Message, "title" | "body" | "format"> & Routing &
+  TemplateReference & { variables?: Record<string, string>; title?: never; body?: never; format?: never };
+
+export type Publish = (Message & Routing & {
+  template_id?: never;
+  template_name?: never;
+  variables?: never;
+}) | TemplatePublish;
+
+export interface TemplateInput {
+  name: string;
+  title: string;
+  body: string;
+  format: "text" | "markdown";
+  shared?: boolean;
+}
+
+export interface Template extends TemplateInput {
+  id: string;
+  variables: string[];
+  shared: boolean;
+  builtin: boolean;
+  can_edit: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SpeechSend {
+  config: { server_url: string; api_key: string; model: string; voice: string };
+  message: Message;
+  destination:
+    | { kind: "inbox"; username: string }
+    | { kind: "topic"; name: string }
+    | { kind: "channels" };
 }
 
 export interface Receipt {
@@ -176,6 +217,19 @@ function withQuery(path: string, params: URLSearchParams): string {
   return params.size ? `${path}?${params}` : path;
 }
 
+function validateIdempotencyKey(idempotencyKey?: string) {
+  if (idempotencyKey !== undefined && (!idempotencyKey || idempotencyKey.length > 128 || /[^!-~]/.test(idempotencyKey))) {
+    throw new TypeError("Invalid Anser idempotency key");
+  }
+}
+
+function paged(path: string, options: PageOptions): string {
+  const query = new URLSearchParams();
+  if (options.cursor !== undefined) query.set("cursor", options.cursor);
+  if (options.limit !== undefined) query.set("limit", String(options.limit));
+  return withQuery(path, query);
+}
+
 export class AnserClient {
   #base: string;
   #key: string;
@@ -195,6 +249,12 @@ export class AnserClient {
     this.#timeout = timeoutMs;
   }
 
+  /** Synthesizes and delivers an MP3. Requires a global administrator credential. */
+  sendSpeech(input: SpeechSend, options: RequestOptions & { idempotencyKey?: string } = {}): Promise<Receipt> {
+    validateIdempotencyKey(options.idempotencyKey);
+    return this.#request("POST", "/speech/send", options, input, options.idempotencyKey);
+  }
+
   send(input: Publish, options: SendOptions = {}): Promise<Receipt> {
     return this.#deliver("/send", input, options);
   }
@@ -208,10 +268,27 @@ export class AnserClient {
   }
 
   messages(options: PageOptions = {}): Promise<Page<MessageDetail>> {
-    const query = new URLSearchParams();
-    if (options.cursor !== undefined) query.set("cursor", options.cursor);
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
-    return this.#request("GET", withQuery("/messages", query), options);
+    return this.#request("GET", paged("/messages", options), options);
+  }
+
+  templates(options: PageOptions = {}): Promise<Page<Template>> {
+    return this.#request("GET", paged("/templates", options), options);
+  }
+
+  template(id: string, options: RequestOptions = {}): Promise<Template> {
+    return this.#request("GET", `/templates/${segment(id)}`, options);
+  }
+
+  createTemplate(input: TemplateInput, options: RequestOptions = {}): Promise<Template> {
+    return this.#request("POST", "/templates", options, input);
+  }
+
+  updateTemplate(id: string, input: TemplateInput, options: RequestOptions = {}): Promise<Template> {
+    return this.#request("PUT", `/templates/${segment(id)}`, options, input);
+  }
+
+  deleteTemplate(id: string, options: RequestOptions = {}): Promise<void> {
+    return this.#request("DELETE", `/templates/${segment(id)}`, options);
   }
 
   subscribe(topic: string, input: SubscriptionInput, options: RequestOptions = {}): Promise<Subscription> {
@@ -224,9 +301,7 @@ export class AnserClient {
 
   #deliver(path: string, input: Publish, options: SendOptions): Promise<Receipt> {
     const { idempotencyKey, wait, waitTimeoutMs } = options;
-    if (idempotencyKey !== undefined && (!idempotencyKey || idempotencyKey.length > 128 || /[^!-~]/.test(idempotencyKey))) {
-      throw new TypeError("Invalid Anser idempotency key");
-    }
+    validateIdempotencyKey(idempotencyKey);
     if (waitTimeoutMs !== undefined && !Number.isFinite(waitTimeoutMs)) {
       throw new TypeError("Invalid Anser wait timeout");
     }

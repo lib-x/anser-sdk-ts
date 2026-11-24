@@ -77,3 +77,61 @@ test("bounds a stalled HTTP request with its deadline", async (t) => {
   const sdk = new AnserClient({ serverUrl, apiKey: "fixture", timeoutMs: 50 });
   await assert.rejects(sdk.message("stalled"), { name: "TimeoutError" });
 });
+
+test("publishes templates without source and manages templates", async (t) => {
+  const requests = [];
+  const item = { id: "a/b", name: "deploy", variables: ["service"], format: "text" };
+  const serverUrl = await listen(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    requests.push([request.method, request.url, body && JSON.parse(body)]);
+    if (request.method === "DELETE") {
+      response.writeHead(204);
+      response.end();
+    } else if (request.url.includes("/publish")) {
+      response.writeHead(202);
+      response.end(JSON.stringify({ message_id: "m1", status: "pending" }));
+    } else if (request.url.startsWith("/v1/templates?")) {
+      response.end(JSON.stringify({ items: [item], next_cursor: null }));
+    } else {
+      response.end(JSON.stringify(item));
+    }
+  });
+  const sdk = new AnserClient({ serverUrl, apiKey: "fixture" });
+  const byName = { template_name: "builtin.deployment", variables: { service: "api" } };
+  assert.equal((await sdk.publish("alerts", byName)).message_id, "m1");
+  assert.deepEqual((await sdk.templates({ limit: 5 })).items, [item]);
+  const input = { name: "deploy", title: "Report", body: "{{service}}", format: "text" };
+  assert.equal((await sdk.createTemplate(input)).id, "a/b");
+  assert.equal((await sdk.template(item.id)).name, "deploy");
+  assert.deepEqual((await sdk.updateTemplate(item.id, input)).variables, ["service"]);
+  await sdk.deleteTemplate(item.id);
+  assert.deepEqual(requests, [
+    ["POST", "/v1/topics/alerts/publish", byName],
+    ["GET", "/v1/templates?limit=5", ""],
+    ["POST", "/v1/templates", input],
+    ["GET", "/v1/templates/a%2Fb", ""],
+    ["PUT", "/v1/templates/a%2Fb", input],
+    ["DELETE", "/v1/templates/a%2Fb", ""],
+  ]);
+});
+
+test("sends speech with a caller supplied idempotency key", async (t) => {
+  const input = {
+    config: { server_url: "https://speech.example", api_key: "fixture", model: "tts-1", voice: "alloy" },
+    message: { body: "Your build is ready" },
+    destination: { kind: "inbox", username: "alice" },
+  };
+  const requests = [];
+  const serverUrl = await listen(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push([request.url, request.headers["idempotency-key"], JSON.parse(Buffer.concat(chunks))]);
+    response.writeHead(201);
+    response.end(JSON.stringify({ message_id: "m1", status: "success" }));
+  });
+  const sdk = new AnserClient({ serverUrl, apiKey: "fixture" });
+  assert.equal((await sdk.sendSpeech(input, { idempotencyKey: "speech-17" })).message_id, "m1");
+  assert.deepEqual(requests, [["/v1/speech/send", "speech-17", input]]);
+});
