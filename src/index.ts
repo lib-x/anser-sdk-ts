@@ -259,6 +259,14 @@ export class AnserClient {
     return this.#deliver("/send", input, options);
   }
 
+  routeNames(options: PageOptions = {}): Promise<Page<string>> {
+    return this.#request("GET", paged("/route-names", options), options);
+  }
+
+  sendToRoute(name: string, input: Publish, options: SendOptions = {}): Promise<Receipt> {
+    return this.#deliver(`/routes/${segment(name)}/send`, input, options);
+  }
+
   publish(topic: string, input: Publish, options: SendOptions = {}): Promise<Receipt> {
     return this.#deliver(`/topics/${segment(topic)}/publish`, input, options);
   }

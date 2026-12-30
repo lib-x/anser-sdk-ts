@@ -135,3 +135,15 @@ test("sends speech with a caller supplied idempotency key", async (t) => {
   assert.equal((await sdk.sendSpeech(input, { idempotencyKey: "speech-17" })).message_id, "m1");
   assert.deepEqual(requests, [["/v1/speech/send", "speech-17", input]]);
 });
+
+test("named routes never use the default endpoint", async (t) => {
+  const serverUrl = await listen(t, (req, res) => {
+    if (req.url === "/v1/route-names") return res.end(JSON.stringify({ items: ["ops"] }));
+    assert.equal(req.url, "/v1/routes/ops/send");
+    assert.ok(req.headers["idempotency-key"]);
+    res.end(JSON.stringify({ message_id: "ok" }));
+  });
+  const client = new AnserClient({ serverUrl, apiKey: "fixture" });
+  const names = await client.routeNames();
+  assert.equal((await client.sendToRoute(names.items[0], { body: "done" }, { idempotencyKey: "send-1" })).message_id, "ok");
+});
