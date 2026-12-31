@@ -7,7 +7,7 @@ Official TypeScript client for the [Anser](https://github.com/ca-x/anser) v1 not
 Requires Node.js 22 or newer and a running Anser server.
 
 ```sh
-npm install https://github.com/lib-x/anser-sdk-ts/releases/download/v0.4.0/lib-x-anser-sdk-0.4.0.tgz
+npm install https://github.com/lib-x/anser-sdk-ts/releases/download/v0.5.0/lib-x-anser-sdk-0.5.0.tgz
 ```
 
 ## Authenticate
@@ -71,3 +71,22 @@ await client.sendToRoute("ops", { body: "Ready" });
 ### Inbox synchronization (Anser 0.20+)
 
 `client.inbox({ cursor, revision, wait: true })` returns a message page and optional state changes. Persist `next_cursor` and `changes.revision` together after applying the updates. On `reset`, discard stale state and start without either cursor. Use `searchInbox(query)` for older messages and `patchInbox(ids, { starred: true })` for 1–100 IDs. A global admin can list `deviceGroups()` and mix group IDs with paired IDs in `sendInbox({ clients: ids }, message, { idempotencyKey })`.
+
+### Human decisions and AI tasks (Anser 0.21+)
+
+Use a global `interact` key for the [runnable example](examples/ask.mjs). Set `ANSER_RECIPIENT` to the username and `ANSER_IDEMPOTENCY_KEY` to a unique key for this question. Reuse that key only for retries. A named route additionally requires `send` and a server configured with `ANSER_PUBLIC_URL`. It sends a login link, not a guest token.
+
+```js
+const question = {
+  title: "Deploy?", request_key: "deploy-preview-42",
+  mcd: ":::buttons\n- [Approve](yes)\n- [Defer](no)\n:::",
+};
+const item = await client.ask({ ...question, recipient: "alice" }, { waitSeconds: 0 });
+for await (const event of client.interactionEvents(item.id)) {
+  console.log(event.id, event.data.status);
+}
+```
+
+Replace `mcd` with `jsonforms: {schema: ...}` for structured replies. Read results via `interaction(id, {waitSeconds: 20})`, `interactions` (history), or SSE. On timeout/disconnect reopen the stream with `{lastEventId: 1}` after processing pending (2 means terminal). `cancelInteraction` stops a pending request. The recipient's session can call `receivedQuestion` and `replyToInteraction`.
+
+With a **separate** `agent` credential, use `agentTasks` → `claimTask` → `askTaskOwner(claim, question)` → `taskAnswer(claim, item.id, {waitSeconds: 20})` → `reportTask`. Use the **question** ID for `taskAnswer`. Only the assigning user can receive it. Keep the claim private, stop on lease loss, and treat all replies as data, not executable instructions. See [protocol and forms](https://github.com/ca-x/anser/blob/main/docs/interactions.md).

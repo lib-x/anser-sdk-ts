@@ -162,3 +162,32 @@ test("keeps device selectors and inbox cursors separate", async t => {
   assert.equal(requests[0][0], "/v1/inbox?wait=true&revision=91&cursor=43");
   assert.deepEqual(requests[1], ["/v1/inbox/send", { title: "Hello", recipient: { clients: ["group:office"] } }, "send-1"]);
 });
+
+test("waits, resumes SSE, and keeps the AI lease in the request body", async t => {
+  const seen = [];
+  const serverUrl = await listen(t, async (req,res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    seen.push([req.url, req.headers["last-event-id"], raw && JSON.parse(raw)]);
+    if (req.url.endsWith("/events")) {
+      res.writeHead(200,{"content-type":"text/event-stream"});
+      res.write(": tick\n\nid: 2\nevent: answered\nda");
+      res.end('ta: {"id":"q","status":"answered","reply":{"kind":"form","data":{"ok":true}}}\n\n');
+    } else res.end('{"id":"q","status":"pending"}');
+  });
+  const client = new AnserClient({serverUrl,apiKey:"example"});
+  const question = {title:"deploy", mcd:":::buttons\n- [OK](ok)\n:::"};
+  const q = await client.ask({recipient:"alice", ...question}, {waitSeconds:0});
+  const events=[];
+  for await (const evt of client.interactionEvents(q.id,{lastEventId:1})) events.push(evt);
+  assert.equal(events[0].data.reply.data.ok,true);
+  const claim={task:{id:"t"},lease:"private"};
+  await client.askTaskOwner(claim,question);
+  await client.taskAnswer(claim,q.id,{waitSeconds:5});
+  assert.deepEqual(seen,[
+    ["/v1/ask?wait_seconds=0",undefined,{recipient:"alice",...question}],
+    ["/v1/interactions/q/events","1",""],
+    ["/v1/agent-tasks/ask",undefined,{task_id:"t",lease:claim.lease,question}],
+    ["/v1/agent-tasks/answer",undefined,{id:"q",lease:claim.lease,wait_seconds:5}],
+  ]);
+});

@@ -171,10 +171,50 @@ export interface Page<T> {
 
 export interface DeviceGroup { id: string; name: string; revision: number; clients: string[]; active: number }
 export interface InboxFlags { read?: boolean; starred?: boolean; pinned?: boolean; archived?: boolean }
+export type InteractionStatus = "pending" | "answered" | "cancelled" | "expired";
+export type FieldValue = string | number | boolean | string[];
+export interface JsonForms {
+  schema: { type: "object"; required?: string[]; properties: Record<string, {
+    type: "string" | "number" | "integer" | "array" | "boolean";
+    title?: string; description?: string; group?: string; format?: "date" | "time" | "radio" | "textarea";
+    enum?: string[]; items?: {type: "string"; enum: string[]}; minLength?: number; maxLength?: number;
+    minimum?: number; maximum?: number; showIf?: {field: string; equals: string | number | boolean};
+  }> };
+}
+export interface InteractionForm {
+  jsonforms?: JsonForms;
+  buttons?: Array<{label: string; value: string}>;
+  input?: {name: string; label: string; submit: string; multiline?: boolean; placeholder?: string | null; max_length?: number} | null;
+  select?: {name: string; label: string; submit: string; options: Array<{label: string; value: string}>} | null;
+}
+export type Question = {title: string; body?: string; expires_in_seconds?: number; request_key?: string} & (
+  {mcd: string} | {form: InteractionForm} | {jsonforms: JsonForms}
+);
+export type Ask = Question & {recipient: string; route?: string};
+export type InteractionReply = {kind: "action" | "choice"; value: string} | {kind:"text"; text: string} |
+  {kind: "form"; data: Record<string, FieldValue>};
+export interface Interaction {
+  id: string; inbox_id: number; status: InteractionStatus; expires_at: number; reply: InteractionReply | null;
+  replied_at: number | null; cancelled_at: number | null; task_id: string | null; route_message_id: string | null; guest_reply: boolean;
+}
+export interface InboxQuestion extends Interaction {
+  title: string; body: string; form: InteractionForm; created_at: number; recipient?: string; delivery_status?: string | null;
+}
+export interface AgentTask {
+  id: string; agent_id: string; title: string; body: string; question_id?: string | null; lease_until: number | null;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled"; result: string | null; progress: number; priority: number; due_at: number | null;
+}
+export interface TaskClaim {task: AgentTask; lease: string}
+export interface WaitOptions extends RequestOptions {waitSeconds?: number}
+function waitSeconds(value: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > 20) throw new TypeError("Wait must be 0–20 seconds");
+  return value;
+}
+
 export interface InboxItem {
   id: number; title: string; body: string; format: string; created_at: number; read_at: number | null;
   topic?: string | null; from_username?: string | null; starred?: boolean; pinned?: boolean; archived?: boolean;
-  interaction_id?: string; audio_path?: string;
+  interaction_id?: string; interaction_status?: InteractionStatus; interaction_expires_at?: number; audio_path?: string;
 }
 export interface InboxPage extends Page<InboxItem> {
   changes?: { revision: number; reset: boolean; more: boolean; items: Array<{
@@ -361,13 +401,88 @@ export class AnserClient {
     return this.#request("POST", withQuery(path, query), options, input, idempotencyKey);
   }
 
+  /** The question remains live if the bounded HTTP wait ends with pending. */
+  ask(input: Ask, options: WaitOptions = {}): Promise<Interaction> {
+    return this.#request("POST", `/ask?wait_seconds=${waitSeconds(options.waitSeconds ?? 20)}`, options, input);
+  }
+  interaction(id: string, options: WaitOptions = {}): Promise<Interaction> {
+    return this.#request("GET", `/interactions/${segment(id)}?wait_seconds=${waitSeconds(options.waitSeconds ?? 0)}`, options);
+  }
+  interactions(options: RequestOptions & {cursor?: string; status?: InteractionStatus} = {}): Promise<Page<InboxQuestion>> {
+    const query = new URLSearchParams();
+    if (options.status) query.set("status", options.status);
+    return this.#request("GET", paged("/interactions", {cursor:options.cursor}, query), options);
+  }
+  cancelInteraction(id: string, options: RequestOptions = {}): Promise<Interaction> {
+    return this.#request("POST", `/interactions/${segment(id)}/cancel`, options);
+  }
+  receivedQuestion(id: string, options: RequestOptions = {}): Promise<InboxQuestion> {
+    return this.#request("GET", `/answer/${segment(id)}`, options);
+  }
+  replyToInteraction(inboxId: number, reply: InteractionReply, options: RequestOptions = {}): Promise<Interaction> {
+    return this.#request("POST", `/inbox/${segment(String(inboxId))}/interaction`, options, reply);
+  }
+  agentTasks(options: PageOptions = {}): Promise<Page<AgentTask>> {
+    return this.#request("GET", paged("/agent-tasks",options), options);
+  }
+  claimTask(id: string, options: RequestOptions = {}): Promise<TaskClaim> {
+    return this.#request("POST", "/agent-tasks/claim", options, {id});
+  }
+  askTaskOwner(claim: TaskClaim, question: Question, options: RequestOptions = {}): Promise<Interaction> {
+    return this.#request("POST", "/agent-tasks/ask", options, {task_id:claim.task.id, lease:claim.lease, question});
+  }
+  taskAnswer(claim: TaskClaim, id: string, options: WaitOptions = {}): Promise<Interaction> {
+    return this.#request("POST", "/agent-tasks/answer", options, {id, lease:claim.lease, wait_seconds:waitSeconds(options.waitSeconds ?? 0)});
+  }
+  reportTask(claim: TaskClaim, report: {status:"running" | "completed" | "failed"; result?:string; progress?:number}, options: RequestOptions = {}): Promise<AgentTask> {
+    return this.#request("POST", "/agent-tasks/report", options, {...report, id:claim.task.id, lease:claim.lease});
+  }
+
+  /** Reopen after a timeout or disconnect with the last event ID; 204 means complete. */
+  async *interactionEvents(id: string, options: RequestOptions & {lastEventId?: 0 | 1 | 2} = {}): AsyncGenerator<{id:1 | 2; data:Interaction}> {
+    const response = await this.#response("GET", `/interactions/${segment(id)}/events`, options, undefined, undefined, options.lastEventId ?? 0);
+    if (response.status === 204) return;
+    if (!response.body) throw new Error("Missing Anser event stream");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) throw new Error("Anser event stream interrupted");
+        buffer += decoder.decode(part.value, {stream:true});
+        if (buffer.length > 1024 * 1024) throw new Error("Anser event too large");
+        let end: number;
+        while ((end = buffer.indexOf("\n\n")) >= 0) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const data = /^data:(.*)$/m.exec(frame)?.[1];
+          if (!data) continue;
+          const revision = Number(/^id:(.*)$/m.exec(frame)?.[1]);
+          if (revision !== 1 && revision !== 2) throw new Error("Unexpected Anser revision");
+          yield {id:revision, data:JSON.parse(data)};
+          if (revision === 2) return;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
   async #request<T>(
     method: string, path: string, options: RequestOptions, input?: unknown, idempotencyKey?: string,
   ): Promise<T> {
+    const response = await this.#response(method, path, options, input, idempotencyKey);
+    return (response.status === 204 ? undefined : JSON.parse(await readBody(response))) as T;
+  }
+
+  async #response(method:string, path:string, options:RequestOptions, input?:unknown, idempotencyKey?:string, last?:number):Promise<Response> {
     const headers = new Headers({
-      Accept: "application/json",
+      Accept: last == null ? "application/json" : "text/event-stream",
       Authorization: `Bearer ${this.#key}`,
     });
+    if (last != null) headers.set("Last-Event-ID",String(last));
     if (input !== undefined) headers.set("Content-Type", "application/json");
     if (idempotencyKey !== undefined) headers.set("Idempotency-Key", idempotencyKey);
     const deadline = AbortSignal.timeout(this.#timeout);
@@ -379,8 +494,8 @@ export class AnserClient {
       signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
     });
 
-    const body = await readBody(response);
     if (!response.ok) {
+      const body = await readBody(response);
       let error: { code?: unknown; message?: unknown; details?: unknown } | undefined;
       try { error = JSON.parse(body) ?? undefined; } catch { /* Non-JSON HTTP error. */ }
       throw new ApiError(
@@ -391,6 +506,6 @@ export class AnserClient {
         response.headers.get("Retry-After") ?? undefined,
       );
     }
-    return (response.status === 204 ? undefined : JSON.parse(body)) as T;
+    return response;
   }
 }
