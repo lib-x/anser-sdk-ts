@@ -7,7 +7,7 @@ Official TypeScript client for the [Anser](https://github.com/ca-x/anser) v1 not
 Requires Node.js 22 or newer and a running Anser server.
 
 ```sh
-npm install https://github.com/lib-x/anser-sdk-ts/releases/download/v0.3.0/lib-x-anser-sdk-0.3.0.tgz
+npm install https://github.com/lib-x/anser-sdk-ts/releases/download/v0.4.0/lib-x-anser-sdk-0.4.0.tgz
 ```
 
 ## Authenticate
@@ -67,3 +67,7 @@ List route names with a global send credential. Use a named route instead of exp
 await client.routeNames();
 await client.sendToRoute("ops", { body: "Ready" });
 ```
+
+### Inbox synchronization (Anser 0.20+)
+
+`client.inbox({ cursor, revision, wait: true })` returns a message page and optional state changes. Persist `next_cursor` and `changes.revision` together after applying the updates. On `reset`, discard stale state and start without either cursor. Use `searchInbox(query)` for older messages and `patchInbox(ids, { starred: true })` for 1–100 IDs. A global admin can list `deviceGroups()` and mix group IDs with paired IDs in `sendInbox({ clients: ids }, message, { idempotencyKey })`.

@@ -169,6 +169,21 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface DeviceGroup { id: string; name: string; revision: number; clients: string[]; active: number }
+export interface InboxFlags { read?: boolean; starred?: boolean; pinned?: boolean; archived?: boolean }
+export interface InboxItem {
+  id: number; title: string; body: string; format: string; created_at: number; read_at: number | null;
+  topic?: string | null; from_username?: string | null; starred?: boolean; pinned?: boolean; archived?: boolean;
+  interaction_id?: string; audio_path?: string;
+}
+export interface InboxPage extends Page<InboxItem> {
+  changes?: { revision: number; reset: boolean; more: boolean; items: Array<{
+    id: number; revision: number; deleted: boolean; read_at: number | null;
+    pinned: boolean | null; archived: boolean | null; starred: boolean | null;
+  }> };
+}
+export type InboxRecipient = string | string[] | { clients: string[] };
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -223,8 +238,7 @@ function validateIdempotencyKey(idempotencyKey?: string) {
   }
 }
 
-function paged(path: string, options: PageOptions): string {
-  const query = new URLSearchParams();
+function paged(path: string, options: PageOptions, query = new URLSearchParams()): string {
   if (options.cursor !== undefined) query.set("cursor", options.cursor);
   if (options.limit !== undefined) query.set("limit", String(options.limit));
   return withQuery(path, query);
@@ -257,6 +271,30 @@ export class AnserClient {
 
   send(input: Publish, options: SendOptions = {}): Promise<Receipt> {
     return this.#deliver("/send", input, options);
+  }
+
+  deviceGroups(options: RequestOptions = {}): Promise<Page<DeviceGroup>> {
+    return this.#request("GET", "/auth/device-groups", options);
+  }
+
+  inbox(options: PageOptions & { revision?: number; wait?: boolean } = {}): Promise<InboxPage> {
+    const query = new URLSearchParams();
+    if (options.wait) query.set("wait", "true");
+    if (options.revision !== undefined) query.set("revision", String(options.revision));
+    return this.#request("GET", paged("/inbox", options, query), options);
+  }
+
+  searchInbox(q: string, options: PageOptions = {}): Promise<Page<InboxItem>> {
+    return this.#request("GET", paged("/inbox/search", options, new URLSearchParams({ q })), options);
+  }
+
+  patchInbox(ids: number[], flags: InboxFlags, options: RequestOptions = {}): Promise<void> {
+    return this.#request("POST", "/inbox/state", options, { ...flags, ids });
+  }
+
+  sendInbox(recipient: InboxRecipient, message: Message, options: RequestOptions & { idempotencyKey?: string } = {}): Promise<{ id: number; message_id?: string }> {
+    validateIdempotencyKey(options.idempotencyKey);
+    return this.#request("POST", "/inbox/send", options, { ...message, recipient }, options.idempotencyKey);
   }
 
   routeNames(options: PageOptions = {}): Promise<Page<string>> {

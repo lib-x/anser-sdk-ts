@@ -147,3 +147,18 @@ test("named routes never use the default endpoint", async (t) => {
   const names = await client.routeNames();
   assert.equal((await client.sendToRoute(names.items[0], { body: "done" }, { idempotencyKey: "send-1" })).message_id, "ok");
 });
+
+test("keeps device selectors and inbox cursors separate", async t => {
+  const requests = [];
+  const serverUrl = await listen(t, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push([req.url, body && JSON.parse(body), req.headers["idempotency-key"]]);
+    res.end("{}");
+  });
+  const client = new AnserClient({ serverUrl, apiKey: "test" });
+  await client.inbox({ cursor: "43", revision: 91, wait: true });
+  await client.sendInbox({ clients: ["group:office"] }, { title: "Hello" }, { idempotencyKey: "send-1" });
+  assert.equal(requests[0][0], "/v1/inbox?wait=true&revision=91&cursor=43");
+  assert.deepEqual(requests[1], ["/v1/inbox/send", { title: "Hello", recipient: { clients: ["group:office"] } }, "send-1"]);
+});
